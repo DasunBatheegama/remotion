@@ -3,6 +3,9 @@
 //   GET  /jobs/:id        -> {status, stage, progress, error?}
 //   GET  /jobs/:id/file   -> the mp4 (supports Range)
 //   GET  /audio/:id/:n.wav -> narration clips (used by the renderer itself)
+//   GET  /scene-prompt    -> {prompt, version}: the scene-authoring prompt the UI sends to the
+//                            model. The UI fetches it rather than keeping its own copy, so a
+//                            field added to the renderer cannot go missing from the prompt.
 import http from "node:http";
 import path from "node:path";
 import fs from "node:fs";
@@ -10,6 +13,7 @@ import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { bundle } from "@remotion/bundler";
 import { renderMedia, selectComposition } from "@remotion/renderer";
+import { SCENE_SYSTEM_PROMPT } from "./scriptPrompt.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 try {
@@ -35,6 +39,9 @@ console.log("Bundle ready.");
 console.log(narrationConfig().key ? `Narration on (${narrationConfig().model}, voice ${narrationConfig().voice}).` : "Narration off (no OPENROUTER_API_KEY).");
 
 const KINDS = new Set(["given", "rule", "step", "answer", "note", "plot"]);
+
+// Lets a caller tell whether the prompt it holds is the current one without diffing the text.
+const PROMPT_VERSION = crypto.createHash("sha256").update(SCENE_SYSTEM_PROMPT).digest("hex").slice(0, 12);
 
 function sanitizePlot(p) {
   if (!p || typeof p !== "object" || typeof p.fn !== "string") return undefined;
@@ -191,6 +198,12 @@ http.createServer(async (req, res) => {
 
   if (API_KEY && req.headers["x-api-key"] !== API_KEY) return send(res, 401, { error: "unauthorized" });
   const m = url.pathname.match(/^\/jobs\/([0-9a-f-]{36})(\/file)?$/);
+
+  // The scene schema lives here, next to the renderer that has to draw it. Serving the prompt
+  // means the Next.js app has one less copy to keep in step.
+  if (req.method === "GET" && url.pathname === "/scene-prompt") {
+    return send(res, 200, { prompt: SCENE_SYSTEM_PROMPT, version: PROMPT_VERSION });
+  }
 
   if (req.method === "POST" && url.pathname === "/render") {
     let raw = ""; for await (const c of req) { raw += c; if (raw.length > 100_000) return send(res, 413, { error: "too large" }); }

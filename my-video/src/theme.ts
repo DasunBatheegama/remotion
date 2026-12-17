@@ -86,12 +86,12 @@ export const THEMES: Record<ThemeName, Theme> = {
     answerGlow: "0 0 60px rgba(255, 132, 0, 0.45)",
   },
 
-  // Same layout on the site's light canvas, for embeds that need it.
+  // The "White" style in the chat: same layout on a white page, with only a faint orange glow.
   light: {
-    canvas: "#FFFCF8",
-    canvasEdge: "#FFF4E8",
-    glow: "rgba(255, 132, 0, 0.14)",
-    glowFaint: "rgba(255, 132, 0, 0.06)",
+    canvas: "#FFFFFF",
+    canvasEdge: "#FAFAFB",
+    glow: "rgba(255, 132, 0, 0.08)",
+    glowFaint: "rgba(255, 132, 0, 0.03)",
     wallpaper: "rgba(15, 23, 42, 0.05)",
 
     card: "#FFFFFF",

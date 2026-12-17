@@ -249,14 +249,21 @@ const ChapterPill: React.FC<{ t: Theme; no: number; label: string }> = ({ t, no,
 );
 
 /** Headline sized down as it gets longer, so it never wraps past two lines. */
-const Headline: React.FC<{ t: Theme; text: string; width: number }> = ({ t, text, width }) => {
+const Headline: React.FC<{ t: Theme; text: string; width: number; maxSize?: number; lines?: 1 | 2 }> = ({
+  t,
+  text,
+  width,
+  maxSize = 84,
+  lines = 2,
+}) => {
   const plain = text.replace(/[*$]/g, "");
-  // Shrink until two lines of this column can hold it; ~0.54em is the average glyph advance
-  // of Inter at weight 800.
-  let size = 84;
-  while (size > 44 && plain.length * size * 0.54 > width * 1.85) size -= 2;
+  // Shrink until `lines` lines of this column can hold it; ~0.54em is the average glyph
+  // advance of Inter at weight 800.
+  let size = maxSize;
+  const room = lines === 1 ? width * 0.95 : width * 1.85;
+  while (size > 40 && plain.length * size * 0.54 > room) size -= 2;
   return (
-    <div style={{ width, textAlign: "center", marginTop: 20 }}>
+    <div style={{ width, textAlign: "center", marginTop: lines === 1 ? 14 : 20 }}>
       <RichText
         size={size}
         mathSize={size * 0.95}
@@ -269,36 +276,43 @@ const Headline: React.FC<{ t: Theme; text: string; width: number }> = ({ t, text
   );
 };
 
-const QuestionCard: React.FC<{ t: Theme; question: string; width: number; startFrame: number }> = ({
+const QuestionCard: React.FC<{ t: Theme; question: string; width: number; startFrame: number; compact?: boolean }> = ({
   t,
   question,
   width,
   startFrame,
+  compact,
 }) => {
   const { opacity, lift } = useEnter(startFrame);
-  const size = question.length > 90 ? 34 : question.length > 56 ? 40 : 46;
+  const size = compact
+    ? question.length > 110 ? 30 : question.length > 70 ? 34 : 38
+    : question.length > 90 ? 34 : question.length > 56 ? 40 : 46;
   return (
     <div
       style={{
+        position: "relative",
         width,
         // Same surface as the step-by-step board below it, so the two read as one set.
         background: t.board,
         border: `2px solid ${t.boardLine}`,
-        borderLeft: `6px solid ${t.brand}`,
-        borderRadius: 32,
+        borderRadius: compact ? 26 : 32,
         boxShadow: t.boardShadow,
         overflow: "hidden",
         opacity,
         transform: `translateY(${lift}px)`,
       }}
     >
-      <div style={{ padding: "30px 40px 34px" }}>
-        <div style={{ fontSize: 22, fontWeight: 800, letterSpacing: "0.14em", color: t.brandBright, textTransform: "uppercase" }}>Question</div>
+      {/* A straight accent bar, clipped by the card corners (a thick border-left curves). */}
+      <div style={{ position: "absolute", left: 0, top: 0, bottom: 0, width: 8, background: t.brand }} />
+      <div style={{ padding: compact ? "20px 36px 22px 44px" : "30px 40px 34px 48px" }}>
+        <div style={{ fontSize: compact ? 19 : 22, fontWeight: 800, letterSpacing: "0.14em", color: t.brandBright, textTransform: "uppercase" }}>
+          Question
+        </div>
         <RichText
           size={size}
           mathSize={size * 1.08}
           highlight={t.brandBright}
-          style={{ display: "block", marginTop: 14, fontWeight: 700, color: t.boardHeader, lineHeight: 1.35 }}
+          style={{ display: "block", marginTop: compact ? 8 : 14, fontWeight: 700, color: t.boardHeader, lineHeight: 1.3 }}
         >
           {question}
         </RichText>
@@ -404,12 +418,21 @@ const AnswerPill: React.FC<{ t: Theme; equation: string; from: number; size: num
   );
 };
 
-const SolutionBoard: React.FC<{ t: Theme; rows: Row[]; activeIndex: number; width: number; maxHeight: number }> = ({
+const SolutionBoard: React.FC<{
+  t: Theme;
+  rows: Row[];
+  activeIndex: number;
+  width: number;
+  maxHeight: number;
+  /** Keep the board at maxHeight from the start, so nothing around it moves as rows appear. */
+  fixed?: boolean;
+}> = ({
   t,
   rows,
   activeIndex,
   width,
   maxHeight,
+  fixed,
 }) => {
   const n = rows.length;
   const gap = n >= 7 ? 16 : n >= 5 ? 22 : 28;
@@ -417,15 +440,33 @@ const SolutionBoard: React.FC<{ t: Theme; rows: Row[]; activeIndex: number; widt
   // one, so count them before choosing a size rather than letting the board overflow.
   const tallRows = rows.filter((r) => /\\[dt]?frac|\\sqrt|\\lim|\\sum|\\int/.test(r.item.scene.equation ?? "")).length;
   const chrome = 32 * 1.3 + 26 + 70; // title + its margin + padding
+  const isTall = (r: Row) => /\\[dt]?frac|\\sqrt|\\lim|\\sum|\\int/.test(r.item.scene.equation ?? "");
   const estimate = (size: number) => chrome + n * gap + (n - tallRows) * size * 1.3 + tallRows * size * 2.45;
   let eqSize = n >= 8 ? 36 : n >= 7 ? 40 : n >= 6 ? 44 : n >= 5 ? 48 : 52;
-  while (eqSize > 26 && estimate(eqSize) > maxHeight) eqSize -= 2;
+  // A short, wide board (the computer layout) should not shrink the maths to fit every row:
+  // it keeps a readable size and scrolls instead (below).
+  const floor = fixed ? 30 : 26;
+  while (eqSize > floor && estimate(eqSize) > maxHeight) eqSize -= 2;
   const labelSize = Math.max(17, Math.round(eqSize * 0.42));
+
+  // If the rows shown so far still do not fit, drop the oldest ones so the current step and
+  // the ghost of the next stay on the board, like a scrolling whiteboard.
+  const rowHeight = (r: Row) =>
+    r.item.scene.kind === "answer" ? (eqSize + 8) * 1.3 + 44 : isTall(r) ? eqSize * 2.25 : eqSize * 1.3;
+  const last = Math.min(activeIndex + 1, n - 1);
+  let first = 0;
+  const used = (from: number) => {
+    let h = chrome;
+    for (let i = from; i <= last; i++) h += rowHeight(rows[i]) + gap;
+    return h;
+  };
+  while (first < activeIndex && used(first) > maxHeight) first++;
   return (
     <div
       style={{
         width,
         maxHeight,
+        height: fixed ? maxHeight : undefined,
         background: t.board,
         border: `2px solid ${t.boardLine}`,
         borderRadius: 32,
@@ -442,7 +483,7 @@ const SolutionBoard: React.FC<{ t: Theme; rows: Row[]; activeIndex: number; widt
       <div style={{ display: "flex", flexDirection: "column", gap }}>
         {rows.map((row, i) => {
           // Reveal one row ahead as a ghost, as the reference reel does.
-          if (i > activeIndex + 1) return null;
+          if (i > activeIndex + 1 || i < first) return null;
           const state = i > activeIndex ? "future" : i === activeIndex ? "active" : "past";
           if (row.item.scene.kind === "answer" && state !== "future") {
             return <AnswerPill key={i} t={t} equation={row.item.scene.equation ?? ""} from={row.item.from} size={eqSize + 8} width={width} />;
@@ -456,7 +497,7 @@ const SolutionBoard: React.FC<{ t: Theme; rows: Row[]; activeIndex: number; widt
 
 /* ---------------------------------------------------------------- subtitle */
 
-const Caption: React.FC<{ t: Theme; item: Timed; width: number }> = ({ t, item, width }) => {
+const Caption: React.FC<{ t: Theme; item: Timed; width: number; compact?: boolean }> = ({ t, item, width, compact }) => {
   const frame = useCurrentFrame();
   const { fps } = useVideoConfig();
   const text = item.scene.text;
@@ -464,7 +505,7 @@ const Caption: React.FC<{ t: Theme; item: Timed; width: number }> = ({ t, item, 
   const local = frame - item.from;
   const pop = spring({ frame: local, fps, config: { damping: 200, mass: 0.5 } });
   const out = interpolate(local, [item.duration - 6, item.duration], [1, 0], { extrapolateLeft: "clamp", extrapolateRight: "clamp" });
-  const size = text.length > 86 ? 36 : text.length > 56 ? 41 : 46;
+  const size = compact ? (text.length > 90 ? 32 : 36) : text.length > 86 ? 36 : text.length > 56 ? 41 : 46;
   return (
     <div style={{ width, display: "flex", justifyContent: "center", opacity: pop * out, transform: `scale(${0.97 + pop * 0.03})` }}>
       <div
@@ -605,9 +646,60 @@ const Stage: React.FC<{
   const activeRow = rows.reduce((acc, r, i) => (r.index <= activeIndex ? i : acc), -1);
   const plotScene = active.scene.plot ? active.scene : null;
 
-  const pad = wide ? 70 : 64;
-  const colWidth = wide ? Math.round((width - pad * 3) / 2) : width - pad * 2;
+  const pad = 64;
+  const colWidth = width - pad * 2;
   const question = props.question || props.title;
+
+  if (wide) {
+    // Computer layout: the mobile reel's single centred column (chapter, headline, question,
+    // board, subtitle bar), set in a 1360px column so it reads the same on a 16:9 screen.
+    const col = Math.min(1360, width - 240);
+    const progress = interpolate(frame - active.from, [0, active.duration], [0, 1], { extrapolateLeft: "clamp", extrapolateRight: "clamp" });
+    // Top: 44 padding + pill 52 + headline (one line) ~92 + gaps; bottom: subtitle bar + footer.
+    const top = 32 + 52 + 80 + 18;
+    const bottom = 200; // subtitle bar (up to two lines) + footer
+    const body = plotScene ? (
+      <div style={{ width: col, display: "flex", gap: 26, alignItems: "flex-start" }}>
+        <PlotCard
+          t={t}
+          plot={plotScene.plot!}
+          width={plotScene.plot!.table ? Math.round(col * 0.58) : col}
+          height={height - top - bottom - 20}
+          progress={progress}
+        />
+        {plotScene.plot!.table ? (
+          <div style={{ flex: 1 }}>
+            <PlotTable
+              t={t}
+              rows={plotScene.plot!.table!}
+              limitColumn={plotScene.plot!.limitColumn}
+              reveal={interpolate(frame - active.from, [active.duration * 0.28, active.duration * 0.96], [0, 1], {
+                extrapolateLeft: "clamp",
+                extrapolateRight: "clamp",
+              })}
+            />
+          </div>
+        ) : null}
+      </div>
+    ) : (
+      <>
+        <QuestionCard t={t} question={question} width={col} startFrame={intro} compact />
+        {rows.length ? (
+          // Fixed height, so nothing above it moves as rows are revealed.
+          <SolutionBoard t={t} rows={rows} activeIndex={activeRow} width={col} maxHeight={height - top - bottom - 150} fixed />
+        ) : null}
+      </>
+    );
+    return (
+      <AbsoluteFill style={{ padding: "32px 0 0", display: "flex", flexDirection: "column", alignItems: "center", gap: 18 }}>
+        <div style={{ display: "flex", flexDirection: "column", alignItems: "center", width: col }}>
+          <ChapterPill t={t} no={active.chapterNo} label={active.chapter || "Solution"} />
+          {active.heading ? <Headline t={t} text={active.heading} width={col} maxSize={58} lines={1} /> : null}
+        </div>
+        <div style={{ display: "flex", flexDirection: "column", gap: 18, width: col }}>{body}</div>
+      </AbsoluteFill>
+    );
+  }
 
   const header = (
     <div style={{ display: "flex", flexDirection: "column", alignItems: "center", width: colWidth }}>
@@ -643,19 +735,10 @@ const Stage: React.FC<{
     <>
       <QuestionCard t={t} question={question} width={colWidth} startFrame={intro} />
       {rows.length ? (
-        <SolutionBoard t={t} rows={rows} activeIndex={activeRow} width={colWidth} maxHeight={wide ? height - 360 : 820} />
+        <SolutionBoard t={t} rows={rows} activeIndex={activeRow} width={colWidth} maxHeight={820} />
       ) : null}
     </>
   );
-
-  if (wide) {
-    return (
-      <AbsoluteFill style={{ padding: `96px ${pad}px 150px`, display: "flex", flexDirection: "row", gap: pad, alignItems: "flex-start" }}>
-        <div style={{ display: "flex", flexDirection: "column", gap: 34, alignItems: "center" }}>{header}</div>
-        <div style={{ display: "flex", flexDirection: "column", gap: 26, flex: 1 }}>{body}</div>
-      </AbsoluteFill>
-    );
-  }
 
   return (
     <AbsoluteFill style={{ padding: `290px ${pad}px 0`, display: "flex", flexDirection: "column", alignItems: "center", gap: 34 }}>
@@ -706,13 +789,13 @@ export const PromptVideo: React.FC<PromptVideoProps> = (props) => {
       </Sequence>
 
       {inScenes && active ? (
-        <div style={{ position: "absolute", left: 0, right: 0, bottom: wide ? 44 : 160, display: "flex", justifyContent: "center" }}>
-          <Caption t={t} item={active} width={Math.min(width - 150, 920)} />
+        <div style={{ position: "absolute", left: 0, right: 0, bottom: wide ? 64 : 160, display: "flex", justifyContent: "center" }}>
+          <Caption t={t} item={active} width={wide ? 1300 : Math.min(width - 150, 920)} compact={wide} />
         </div>
       ) : null}
 
       {frame < outroFrom ? (
-        <div style={{ position: "absolute", left: 0, right: 0, bottom: wide ? 0 : 58 }}>
+        <div style={{ position: "absolute", left: 0, right: 0, bottom: wide ? 18 : 58, transform: wide ? "scale(0.85)" : undefined }}>
           <Footer t={t} />
         </div>
       ) : null}
