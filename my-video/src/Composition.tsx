@@ -1,71 +1,723 @@
-import { AbsoluteFill, CalculateMetadataFunction, Composition, Sequence, interpolate, spring, useCurrentFrame, useVideoConfig } from "remotion";
+/**
+ * Mathemly prompt-to-video.
+ *
+ * Modelled on the two reference reels (`D:\mathemly reels`):
+ *
+ *   Mathemly_Calculus_Reel_60s.mp4   - the solve segment: a white question card above a dark
+ *                                      "Step-by-step solution" board whose rows ACCUMULATE, each
+ *                                      with a small-caps label in the left gutter, ending in an
+ *                                      orange answer pill, with a subtitle bar under it.
+ *   mathemly-derivative-x2-v2.MP4    - the concept segment: a graph card with a live badge and a
+ *                                      running table, and a one-line caption at the top.
+ *
+ * The important change from the previous version is that the solution is ONE board that fills in,
+ * not a new card per step: the viewer can see the whole derivation at the moment the answer lands,
+ * which is what makes the reference reel readable at reel speed.
+ */
+import React from "react";
+import {
+  AbsoluteFill,
+  Audio,
+  CalculateMetadataFunction,
+  Composition,
+  Img,
+  Sequence,
+  continueRender,
+  delayRender,
+  interpolate,
+  spring,
+  staticFile,
+  useCurrentFrame,
+  useVideoConfig,
+} from "remotion";
+import { FONT_FAMILY, MATH_FONT, THEMES, Theme, ThemeName } from "./theme";
+import { RichText, Tex } from "./math";
+import { Plot, PlotCard, PlotTable } from "./plot";
+
+export type SceneKind = "given" | "rule" | "step" | "answer" | "note" | "plot";
 
 export type Scene = {
+  /** How the row is drawn. "rule" is orange, "answer" becomes the final pill. */
+  kind?: SceneKind;
+  /** Chapter shown in the top pill, e.g. "SET UP". Inherited from the previous scene if absent. */
+  chapter?: string;
+  /** Headline under the pill. `*stars*` mark the words drawn in orange. Also inherited. */
   heading?: string;
+  /** Small-caps tag in the board's left gutter, e.g. "GIVEN", "POWER RULE", "STEP 2". */
+  label?: string;
+  /** The spoken line, also shown as the subtitle. `$...$` for inline maths, `*stars*` for orange. */
   text?: string;
-  equation?: string; // plain text for now; KaTeX rendering is a later phase
+  /** LaTeX for this row of the board. */
+  equation?: string;
+  /** A graph instead of a board row (reel 2). */
+  plot?: Plot;
   seconds?: number;
+  /** Narration clip URL, added by the render server. */
+  audio?: string;
 };
 
 export type PromptVideoProps = {
   title: string;
+  /** The student's problem, shown on the white card. Falls back to the title. */
+  question?: string;
+  /** Used by the outro: "Master <topic> with Mathemly". */
+  topic?: string;
   scenes: Scene[];
+  theme?: ThemeName;
+  format?: "reel" | "wide";
+  introAudio?: string;
+  introSeconds?: number;
+  outroAudio?: string;
+  outroSeconds?: number;
 };
 
 const FPS = 30;
-const DEFAULT_SCENE_SECONDS = 5;
-const INTRO_SECONDS = 2;
+const DEFAULT_SCENE_SECONDS = 4;
+const DEFAULT_INTRO_SECONDS = 3;
+const DEFAULT_OUTRO_SECONDS = 2.6;
+const SIZES = { reel: { width: 1080, height: 1920 }, wide: { width: 1920, height: 1080 } };
 
-const sceneFrames = (s: Scene) => Math.round((s.seconds ?? DEFAULT_SCENE_SECONDS) * FPS);
+// Load the site's Inter before any frame renders, so headings do not reflow mid-render.
+const fontHandle = delayRender("Loading Inter font");
+new FontFace("MathemlyInter", `url(${staticFile("inter-var.woff2")}) format("woff2")`, { weight: "100 900" })
+  .load()
+  .then((font) => {
+    document.fonts.add(font);
+    continueRender(fontHandle);
+  })
+  .catch(() => continueRender(fontHandle)); // fall back to system fonts rather than failing the render
+
+const secs = (n: number) => Math.round(n * FPS);
+const sceneFrames = (s: Scene) => secs(s.seconds ?? DEFAULT_SCENE_SECONDS);
+const introFrames = (p: PromptVideoProps) => secs(p.introSeconds ?? DEFAULT_INTRO_SECONDS);
+const outroFrames = (p: PromptVideoProps) => secs(p.outroSeconds ?? DEFAULT_OUTRO_SECONDS);
+
+type Timed = { scene: Scene; from: number; duration: number; chapter: string; heading: string; chapterNo: number };
+
+/** Resolve inherited chapters/headings and lay the scenes out on the timeline. */
+function plan(props: PromptVideoProps) {
+  const intro = introFrames(props);
+  const outro = outroFrames(props);
+  let at = intro;
+  let chapter = "";
+  let heading = "";
+  let chapterNo = 0;
+  const timed: Timed[] = props.scenes.map((scene) => {
+    if (scene.chapter && scene.chapter !== chapter) {
+      chapter = scene.chapter;
+      chapterNo += 1;
+    }
+    if (scene.heading) heading = scene.heading;
+    const duration = sceneFrames(scene);
+    const item: Timed = { scene, from: at, duration, chapter, heading, chapterNo: Math.max(chapterNo, 1) };
+    at += duration;
+    return item;
+  });
+  return { intro, outro, timed, outroFrom: at, total: at + outro };
+}
 
 const calculateMetadata: CalculateMetadataFunction<PromptVideoProps> = ({ props }) => {
-  const total = INTRO_SECONDS * FPS + props.scenes.reduce((sum, s) => sum + sceneFrames(s), 0);
-  return { durationInFrames: Math.max(total, FPS) };
+  const { total } = plan(props);
+  const size = SIZES[props.format === "wide" ? "wide" : "reel"];
+  return { durationInFrames: Math.max(total, FPS), fps: FPS, ...size };
 };
 
-const Fade: React.FC<{ children: React.ReactNode; duration: number }> = ({ children, duration }) => {
+/* ------------------------------------------------------------------ motion */
+
+/** Spring in from below; `out` fades the last few frames of a slot. */
+const useEnter = (startFrame: number, out?: { at: number; frames?: number }) => {
   const frame = useCurrentFrame();
   const { fps } = useVideoConfig();
-  const enter = spring({ frame, fps, config: { damping: 200 } });
-  const exit = interpolate(frame, [duration - 10, duration], [1, 0], { extrapolateLeft: "clamp", extrapolateRight: "clamp" });
+  const enter = spring({ frame: frame - startFrame, fps, config: { damping: 200, mass: 0.7 } });
+  const exit = out
+    ? interpolate(frame, [out.at - (out.frames ?? 8), out.at], [1, 0], { extrapolateLeft: "clamp", extrapolateRight: "clamp" })
+    : 1;
+  return { opacity: enter * exit, lift: (1 - enter) * 26, enter };
+};
+
+/* -------------------------------------------------------------- background */
+
+const FORMULAE = [
+  "f′(x)", "dy/dx", "x² + y² = r²", "lim h→0", "sin²θ + cos²θ = 1", "∫ f(x) dx",
+  "Σ aₙ", "eⁱᵖ + 1 = 0", "a₁ + a₂ + ⋯ + aₙ", "Δy/Δx", "∂", "√x", "n!", "∞", "π",
+  "∮", "d/dx", "∇·F", "P(A∩B)", "θ", "λ", "logₐ x", "x = −b ± √(b²−4ac) / 2a", "∴",
+];
+
+/** Deterministic PRNG, so the wallpaper is identical on every render of the same video. */
+const mulberry = (seed: number) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+
+const Wallpaper: React.FC<{ t: Theme; width: number; height: number }> = ({ t, width, height }) => {
+  const frame = useCurrentFrame();
+  const items = React.useMemo(() => {
+    const rnd = mulberry(7);
+    return FORMULAE.concat(FORMULAE.slice(0, 8)).map((text, i) => ({
+      text,
+      x: rnd() * 1.1 - 0.05,
+      y: rnd(),
+      size: 26 + rnd() * 34,
+      drift: 10 + rnd() * 26,
+      phase: rnd() * Math.PI * 2,
+      tilt: (rnd() - 0.5) * 10,
+      fade: 0.45 + rnd() * 0.75,
+      i,
+    }));
+  }, []);
   return (
-    <AbsoluteFill style={{ opacity: enter * exit, transform: `translateY(${(1 - enter) * 40}px)`, justifyContent: "center", alignItems: "center", padding: 80, textAlign: "center" }}>
-      {children}
+    <AbsoluteFill style={{ overflow: "hidden", fontFamily: MATH_FONT }}>
+      {items.map((it) => (
+        <span
+          key={it.i}
+          style={{
+            position: "absolute",
+            left: it.x * width,
+            top: it.y * height,
+            fontSize: it.size,
+            color: t.wallpaper,
+            opacity: it.fade,
+            whiteSpace: "nowrap",
+            transform: `translateY(${Math.sin(frame / 90 + it.phase) * it.drift}px) rotate(${it.tilt}deg)`,
+          }}
+        >
+          {it.text}
+        </span>
+      ))}
     </AbsoluteFill>
   );
 };
 
-const SceneView: React.FC<{ scene: Scene; duration: number }> = ({ scene, duration }) => (
-  <Fade duration={duration}>
-    {scene.heading && <h2 style={{ fontSize: 64, color: "#93c5fd", margin: 0 }}>{scene.heading}</h2>}
-    {scene.text && <p style={{ fontSize: 44, lineHeight: 1.4, maxWidth: 1400, margin: "24px 0" }}>{scene.text}</p>}
-    {scene.equation && (
-      <div style={{ fontSize: 72, fontFamily: "Cambria Math, Georgia, serif", background: "#1e293b", padding: "24px 48px", borderRadius: 16 }}>
-        {scene.equation}
-      </div>
-    )}
-  </Fade>
+const Backdrop: React.FC<{ t: Theme; width: number; height: number }> = ({ t, width, height }) => {
+  const frame = useCurrentFrame();
+  const breathe = 1 + Math.sin(frame / 110) * 0.06;
+  return (
+    <>
+      <AbsoluteFill style={{ background: t.canvas }} />
+      <AbsoluteFill
+        style={{
+          background: `radial-gradient(${58 * breathe}% ${34 * breathe}% at 50% 6%, ${t.glow} 0%, transparent 72%),
+                       radial-gradient(70% 40% at 100% 96%, ${t.glowFaint} 0%, transparent 70%),
+                       radial-gradient(60% 36% at 0% 70%, ${t.glowFaint} 0%, transparent 70%)`,
+        }}
+      />
+      <Wallpaper t={t} width={width} height={height} />
+      <AbsoluteFill
+        style={{ background: `radial-gradient(130% 80% at 50% 50%, transparent 38%, ${t.canvasEdge} 100%)`, opacity: 0.85 }}
+      />
+    </>
+  );
+};
+
+/* ------------------------------------------------------------------ chrome */
+
+const TopProgress: React.FC<{ t: Theme; total: number }> = ({ t, total }) => {
+  const frame = useCurrentFrame();
+  return (
+    <div style={{ position: "absolute", top: 0, left: 0, right: 0, height: 6, background: "rgba(255,255,255,0.07)" }}>
+      <div
+        style={{
+          width: `${Math.min(100, (frame / Math.max(total, 1)) * 100)}%`,
+          height: "100%",
+          background: `linear-gradient(90deg, ${t.brandDeep}, ${t.brandBright})`,
+        }}
+      />
+    </div>
+  );
+};
+
+const ChapterPill: React.FC<{ t: Theme; no: number; label: string }> = ({ t, no, label }) => (
+  <div
+    style={{
+      alignSelf: "center",
+      background: t.brandSoft,
+      border: `2px solid ${t.brandBorder}`,
+      color: t.brandBright,
+      borderRadius: 999,
+      padding: "10px 26px",
+      fontSize: 27,
+      fontWeight: 700,
+      letterSpacing: "0.1em",
+      textTransform: "uppercase",
+      whiteSpace: "nowrap",
+    }}
+  >
+    {String(no).padStart(2, "0")} · {label}
+  </div>
 );
 
-export const PromptVideo: React.FC<PromptVideoProps> = ({ title, scenes }) => {
-  let start = INTRO_SECONDS * FPS;
+/** Headline sized down as it gets longer, so it never wraps past two lines. */
+const Headline: React.FC<{ t: Theme; text: string; width: number }> = ({ t, text, width }) => {
+  const plain = text.replace(/[*$]/g, "");
+  // Shrink until two lines of this column can hold it; ~0.54em is the average glyph advance
+  // of Inter at weight 800.
+  let size = 84;
+  while (size > 44 && plain.length * size * 0.54 > width * 1.85) size -= 2;
   return (
-    <AbsoluteFill style={{ background: "linear-gradient(135deg,#0f172a,#1e3a8a)", color: "white", fontFamily: "Inter, Arial, sans-serif" }}>
-      <Sequence durationInFrames={INTRO_SECONDS * FPS}>
-        <Fade duration={INTRO_SECONDS * FPS}>
-          <h1 style={{ fontSize: 96, margin: 0 }}>{title}</h1>
-        </Fade>
+    <div style={{ width, textAlign: "center", marginTop: 20 }}>
+      <RichText
+        size={size}
+        mathSize={size * 0.95}
+        highlight={t.brandBright}
+        style={{ fontWeight: 800, color: t.ink, letterSpacing: "-0.02em", lineHeight: 1.12, display: "block" }}
+      >
+        {text}
+      </RichText>
+    </div>
+  );
+};
+
+const QuestionCard: React.FC<{ t: Theme; question: string; width: number; startFrame: number }> = ({
+  t,
+  question,
+  width,
+  startFrame,
+}) => {
+  const { opacity, lift } = useEnter(startFrame);
+  const size = question.length > 90 ? 34 : question.length > 56 ? 40 : 46;
+  return (
+    <div
+      style={{
+        width,
+        background: t.card,
+        borderRadius: 28,
+        boxShadow: t.shadow,
+        overflow: "hidden",
+        opacity,
+        transform: `translateY(${lift}px)`,
+      }}
+    >
+      <div style={{ background: "#F3F4F7", borderBottom: `1px solid ${t.cardLine}`, padding: "14px 26px", display: "flex", alignItems: "center", gap: 10 }}>
+        {["#FF5F57", "#FEBC2E", "#28C840"].map((c) => (
+          <span key={c} style={{ width: 16, height: 16, borderRadius: 999, background: c }} />
+        ))}
+        <span style={{ marginLeft: 14, fontSize: 22, color: "#6B7280", fontWeight: 600 }}>mathemly.com/solve</span>
+      </div>
+      <div style={{ padding: "30px 38px 34px" }}>
+        <div style={{ fontSize: 21, fontWeight: 800, letterSpacing: "0.14em", color: t.brandDeep, textTransform: "uppercase" }}>Question</div>
+        <RichText
+          size={size}
+          mathSize={size * 1.08}
+          highlight={t.brandDeep}
+          style={{ display: "block", marginTop: 14, fontWeight: 700, color: t.cardInk, lineHeight: 1.35 }}
+        >
+          {question}
+        </RichText>
+      </div>
+    </div>
+  );
+};
+
+/* ------------------------------------------------------------- the board */
+
+type Row = { item: Timed; index: number };
+
+const GUTTER = 210;
+
+const LABEL = (size: number, color: string): React.CSSProperties => ({
+  width: GUTTER,
+  flexShrink: 0,
+  fontSize: size,
+  fontWeight: 700,
+  letterSpacing: "0.1em",
+  color,
+  textTransform: "uppercase",
+  whiteSpace: "nowrap",
+  overflow: "hidden",
+  textOverflow: "ellipsis",
+});
+
+const BoardRow: React.FC<{
+  t: Theme;
+  row: Row;
+  state: "past" | "active" | "future";
+  eqSize: number;
+  labelSize: number;
+  space: number;
+}> = ({ t, row, state, eqSize, labelSize, space }) => {
+  const { scene, from } = row.item;
+  // Shrink a long line rather than letting it run off the board. ~0.5em is the average advance
+  // of the serif maths stack; \frac and friends do not print, so they come off the count.
+  const printed = (scene.equation ?? "").replace(/\\[A-Za-z]+|[{}]/g, "  ").length;
+  const size = Math.max(22, Math.min(eqSize, Math.floor(space / Math.max(printed * 0.5, 1))));
+  const { opacity, lift } = useEnter(from);
+  const rule = scene.kind === "rule";
+  const dim = state === "past" ? 0.68 : 1;
+  if (state === "future") {
+    return (
+      <div style={{ display: "flex", alignItems: "baseline", gap: 26, opacity: 1 }}>
+        <div style={LABEL(labelSize, t.ghost)}>{scene.label ?? ""}</div>
+        <Tex size={size} color={t.ghost}>
+          {scene.equation ?? ""}
+        </Tex>
+      </div>
+    );
+  }
+  return (
+    <div
+      style={{
+        display: "flex",
+        alignItems: "baseline",
+        gap: 26,
+        opacity: opacity * dim,
+        transform: `translateY(${lift * 0.5}px)`,
+      }}
+    >
+      <div style={LABEL(labelSize, rule ? t.brandBright : t.inkMuted)}>{scene.label ?? ""}</div>
+      <Tex size={size} color={rule ? t.brandBright : t.ink}>
+        {scene.equation ?? ""}
+      </Tex>
+    </div>
+  );
+};
+
+const AnswerPill: React.FC<{ t: Theme; equation: string; from: number; size: number; width: number }> = ({
+  t,
+  equation,
+  from,
+  size,
+  width,
+}) => {
+  const frame = useCurrentFrame();
+  const { fps } = useVideoConfig();
+  const printed = equation.replace(/\\[A-Za-z]+|[{}]/g, "  ").length;
+  const fitted = Math.max(26, Math.min(size, Math.floor((width - 190) / Math.max(printed * 0.5, 1))));
+  const pop = spring({ frame: frame - from, fps, config: { damping: 11, mass: 0.6, stiffness: 120 } });
+  const pulse = 0.75 + Math.sin(Math.max(0, frame - from) / 9) * 0.25;
+  return (
+    <div style={{ display: "flex", justifyContent: "center", marginTop: 14 }}>
+      <div
+        style={{
+          background: `linear-gradient(135deg, ${t.brand}, ${t.brandDeep})`,
+          color: "#FFFFFF",
+          borderRadius: 22,
+          padding: "20px 52px",
+          boxShadow: `0 0 ${40 + pulse * 40}px rgba(255, 132, 0, ${0.25 + pulse * 0.25})`,
+          transform: `scale(${0.82 + pop * 0.18})`,
+          opacity: Math.min(1, pop * 1.6),
+        }}
+      >
+        <Tex size={fitted} color="#FFFFFF" style={{ fontWeight: 600 }}>
+          {equation}
+        </Tex>
+      </div>
+    </div>
+  );
+};
+
+const SolutionBoard: React.FC<{ t: Theme; rows: Row[]; activeIndex: number; width: number; maxHeight: number }> = ({
+  t,
+  rows,
+  activeIndex,
+  width,
+  maxHeight,
+}) => {
+  const n = rows.length;
+  const gap = n >= 7 ? 16 : n >= 5 ? 22 : 28;
+  // Rows containing a fraction, a radical or a limit are roughly 2.4x the height of a plain
+  // one, so count them before choosing a size rather than letting the board overflow.
+  const tallRows = rows.filter((r) => /\\[dt]?frac|\\sqrt|\\lim|\\sum|\\int/.test(r.item.scene.equation ?? "")).length;
+  const chrome = 32 * 1.3 + 26 + 70; // title + its margin + padding
+  const estimate = (size: number) => chrome + n * gap + (n - tallRows) * size * 1.3 + tallRows * size * 2.45;
+  let eqSize = n >= 8 ? 36 : n >= 7 ? 40 : n >= 6 ? 44 : n >= 5 ? 48 : 52;
+  while (eqSize > 26 && estimate(eqSize) > maxHeight) eqSize -= 2;
+  const labelSize = Math.max(17, Math.round(eqSize * 0.42));
+  return (
+    <div
+      style={{
+        width,
+        maxHeight,
+        background: t.board,
+        border: `2px solid ${t.boardLine}`,
+        borderRadius: 32,
+        boxShadow: t.boardShadow,
+        padding: "32px 40px 38px",
+        display: "flex",
+        flexDirection: "column",
+        overflow: "hidden",
+      }}
+    >
+      <div style={{ fontSize: 32, fontWeight: 700, color: t.boardHeader, marginBottom: 26, letterSpacing: "-0.01em" }}>
+        Step-by-step solution
+      </div>
+      <div style={{ display: "flex", flexDirection: "column", gap }}>
+        {rows.map((row, i) => {
+          // Reveal one row ahead as a ghost, as the reference reel does.
+          if (i > activeIndex + 1) return null;
+          const state = i > activeIndex ? "future" : i === activeIndex ? "active" : "past";
+          if (row.item.scene.kind === "answer" && state !== "future") {
+            return <AnswerPill key={i} t={t} equation={row.item.scene.equation ?? ""} from={row.item.from} size={eqSize + 8} width={width} />;
+          }
+          return <BoardRow key={i} t={t} row={row} state={state} eqSize={eqSize} labelSize={labelSize} space={width - GUTTER - 106} />;
+        })}
+      </div>
+    </div>
+  );
+};
+
+/* ---------------------------------------------------------------- subtitle */
+
+const Caption: React.FC<{ t: Theme; item: Timed; width: number }> = ({ t, item, width }) => {
+  const frame = useCurrentFrame();
+  const { fps } = useVideoConfig();
+  const text = item.scene.text;
+  if (!text) return null;
+  const local = frame - item.from;
+  const pop = spring({ frame: local, fps, config: { damping: 200, mass: 0.5 } });
+  const out = interpolate(local, [item.duration - 6, item.duration], [1, 0], { extrapolateLeft: "clamp", extrapolateRight: "clamp" });
+  const size = text.length > 86 ? 36 : text.length > 56 ? 41 : 46;
+  return (
+    <div style={{ width, display: "flex", justifyContent: "center", opacity: pop * out, transform: `scale(${0.97 + pop * 0.03})` }}>
+      <div
+        style={{
+          background: t.caption,
+          borderRadius: 22,
+          padding: "20px 30px",
+          maxWidth: width,
+          textAlign: "center",
+        }}
+      >
+        <RichText
+          size={size}
+          mathSize={size * 1.05}
+          highlight={t.brandBright}
+          style={{ fontWeight: 700, color: t.captionInk, lineHeight: 1.3, display: "block", overflowWrap: "anywhere" }}
+        >
+          {text}
+        </RichText>
+      </div>
+    </div>
+  );
+};
+
+const Footer: React.FC<{ t: Theme }> = ({ t }) => (
+  <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 14 }}>
+    <Img src={staticFile("logo.png")} style={{ width: 42, height: 42 }} />
+    <span style={{ fontSize: 30, fontWeight: 700, color: t.inkSoft }}>mathemly.com</span>
+  </div>
+);
+
+/* ------------------------------------------------------------ intro / outro */
+
+const Logo: React.FC<{ size: number; from: number }> = ({ size, from }) => {
+  const frame = useCurrentFrame();
+  const { fps } = useVideoConfig();
+  const pop = spring({ frame: frame - from, fps, config: { damping: 12, mass: 0.7 } });
+  return (
+    <div style={{ position: "relative", transform: `scale(${0.7 + pop * 0.3})` }}>
+      <div
+        style={{
+          position: "absolute",
+          inset: -size * 0.3,
+          borderRadius: 999,
+          background: "radial-gradient(circle, rgba(255,132,0,0.4) 0%, transparent 65%)",
+        }}
+      />
+      <Img src={staticFile("logo.png")} style={{ width: size, height: size, position: "relative" }} />
+    </div>
+  );
+};
+
+const Intro: React.FC<{ t: Theme; title: string; question: string; duration: number; width: number }> = ({
+  t,
+  title,
+  question,
+  duration,
+  width,
+}) => {
+  const { opacity, lift } = useEnter(0, { at: duration, frames: 9 });
+  const text = question || title;
+  const size = text.length > 64 ? 46 : text.length > 40 ? 54 : 62;
+  return (
+    <AbsoluteFill style={{ justifyContent: "center", alignItems: "center", padding: "0 80px", textAlign: "center" }}>
+      <div style={{ opacity, transform: `translateY(${lift}px)`, display: "flex", flexDirection: "column", alignItems: "center" }}>
+        <Logo size={168} from={0} />
+        <div style={{ fontSize: 68, fontWeight: 800, color: t.ink, marginTop: 26, letterSpacing: "-0.02em" }}>
+          Mathe<span style={{ color: t.brand }}>mly</span>
+        </div>
+        <div style={{ fontSize: 28, fontWeight: 700, color: t.brandBright, letterSpacing: "0.16em", textTransform: "uppercase", marginTop: 34 }}>
+          Step-by-step solution
+        </div>
+        <div style={{ width: 120, height: 3, background: t.brandBorder, borderRadius: 999, margin: "22px 0 24px" }} />
+        <RichText
+          size={size}
+          mathSize={size * 1.08}
+          highlight={t.brandBright}
+          style={{ fontWeight: 800, color: t.ink, lineHeight: 1.22, maxWidth: width, display: "block" }}
+        >
+          {text}
+        </RichText>
+      </div>
+    </AbsoluteFill>
+  );
+};
+
+const Outro: React.FC<{ t: Theme; topic: string }> = ({ t, topic }) => {
+  const { opacity, lift } = useEnter(0);
+  const frame = useCurrentFrame();
+  const fadeIn = interpolate(frame, [0, 8], [0, 1], { extrapolateLeft: "clamp", extrapolateRight: "clamp" });
+  return (
+    <AbsoluteFill style={{ justifyContent: "center", alignItems: "center", textAlign: "center", opacity: fadeIn }}>
+      <div style={{ opacity, transform: `translateY(${lift}px)`, display: "flex", flexDirection: "column", alignItems: "center" }}>
+        <Logo size={188} from={2} />
+        <div style={{ fontSize: 52, fontWeight: 800, color: t.ink, marginTop: 34, lineHeight: 1.2 }}>
+          Master {topic} with
+        </div>
+        <div style={{ fontSize: 72, fontWeight: 800, color: t.brand, letterSpacing: "-0.02em", marginTop: 4 }}>Mathemly</div>
+        <div style={{ fontSize: 30, fontWeight: 600, color: t.inkSoft, letterSpacing: "0.06em", marginTop: 16 }}>
+          Learn · Practice · Excel
+        </div>
+        <div
+          style={{
+            marginTop: 42,
+            background: `linear-gradient(135deg, ${t.brand}, ${t.brandDeep})`,
+            color: "#FFFFFF",
+            fontSize: 38,
+            fontWeight: 800,
+            borderRadius: 999,
+            padding: "20px 54px",
+            boxShadow: t.answerGlow,
+          }}
+        >
+          mathemly.com
+        </div>
+      </div>
+    </AbsoluteFill>
+  );
+};
+
+/* ------------------------------------------------------------------- stage */
+
+const Stage: React.FC<{
+  t: Theme;
+  props: PromptVideoProps;
+  layout: ReturnType<typeof plan>;
+  wide: boolean;
+  width: number;
+  height: number;
+}> = ({ t, props, layout, wide, width, height }) => {
+  const frame = useCurrentFrame();
+  const { timed, intro, outroFrom } = layout;
+  if (frame < intro || frame >= outroFrom || !timed.length) return null;
+
+  const activeIndex = Math.max(0, timed.findIndex((s, i) => frame < s.from + s.duration || i === timed.length - 1));
+  const active = timed[activeIndex];
+  const rows: Row[] = timed.map((item, index) => ({ item, index })).filter((r) => r.item.scene.equation);
+  const activeRow = rows.reduce((acc, r, i) => (r.index <= activeIndex ? i : acc), -1);
+  const plotScene = active.scene.plot ? active.scene : null;
+
+  const pad = wide ? 70 : 64;
+  const colWidth = wide ? Math.round((width - pad * 3) / 2) : width - pad * 2;
+  const question = props.question || props.title;
+
+  const header = (
+    <div style={{ display: "flex", flexDirection: "column", alignItems: "center", width: colWidth }}>
+      <ChapterPill t={t} no={active.chapterNo} label={active.chapter || "Solution"} />
+      {active.heading ? <Headline t={t} text={active.heading} width={colWidth} /> : null}
+    </div>
+  );
+
+  const body = plotScene ? (
+    <div style={{ width: colWidth }}>
+      <PlotCard
+        t={t}
+        plot={plotScene.plot!}
+        width={colWidth}
+        height={Math.min(Math.round(colWidth * 0.86), wide ? 560 : 760)}
+        reveal={interpolate(frame - active.from, [0, active.duration * 0.8], [0, 1], { extrapolateLeft: "clamp", extrapolateRight: "clamp" })}
+      />
+      {plotScene.plot!.table ? (
+        <PlotTable
+          t={t}
+          rows={plotScene.plot!.table!}
+          reveal={interpolate(frame - active.from, [active.duration * 0.2, active.duration * 0.9], [0, 1], {
+            extrapolateLeft: "clamp",
+            extrapolateRight: "clamp",
+          })}
+        />
+      ) : null}
+    </div>
+  ) : (
+    <>
+      <QuestionCard t={t} question={question} width={colWidth} startFrame={intro} />
+      {rows.length ? (
+        <SolutionBoard t={t} rows={rows} activeIndex={activeRow} width={colWidth} maxHeight={wide ? height - 360 : 820} />
+      ) : null}
+    </>
+  );
+
+  if (wide) {
+    return (
+      <AbsoluteFill style={{ padding: `96px ${pad}px 150px`, display: "flex", flexDirection: "row", gap: pad, alignItems: "flex-start" }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: 34, alignItems: "center" }}>{header}</div>
+        <div style={{ display: "flex", flexDirection: "column", gap: 26, flex: 1 }}>{body}</div>
+      </AbsoluteFill>
+    );
+  }
+
+  return (
+    <AbsoluteFill style={{ padding: `290px ${pad}px 0`, display: "flex", flexDirection: "column", alignItems: "center", gap: 34 }}>
+      {header}
+      <div style={{ display: "flex", flexDirection: "column", gap: 26, width: colWidth, marginTop: 10 }}>{body}</div>
+    </AbsoluteFill>
+  );
+};
+
+/* --------------------------------------------------------------- the video */
+
+export const PromptVideo: React.FC<PromptVideoProps> = (props) => {
+  const { title, theme = "dark", introAudio, outroAudio, topic } = props;
+  const t = THEMES[theme] ?? THEMES.dark;
+  const { width, height } = useVideoConfig();
+  const frame = useCurrentFrame();
+  const wide = props.format === "wide";
+  const layout = React.useMemo(() => plan(props), [props]);
+  const { intro, outro, timed, outroFrom, total } = layout;
+
+  const active = timed.find((s) => frame >= s.from && frame < s.from + s.duration) ?? timed[timed.length - 1];
+  const inScenes = frame >= intro && frame < outroFrom;
+
+  return (
+    <AbsoluteFill style={{ fontFamily: FONT_FAMILY, color: t.ink, background: t.canvas }}>
+      <Backdrop t={t} width={width} height={height} />
+
+      <Sequence durationInFrames={intro}>
+        <Intro t={t} title={title} question={props.question ?? ""} duration={intro} width={width - 160} />
+        {introAudio ? <Audio src={introAudio} /> : null}
       </Sequence>
-      {scenes.map((scene, i) => {
-        const d = sceneFrames(scene);
-        const from = start;
-        start += d;
-        return (
-          <Sequence key={i} from={from} durationInFrames={d}>
-            <SceneView scene={scene} duration={d} />
+
+      <Stage t={t} props={props} layout={layout} wide={wide} width={width} height={height} />
+
+      {/* Narration stays on its own sequence per scene; the visuals read the global frame
+          so the board can accumulate across scenes instead of being remounted. */}
+      {timed.map((item, i) =>
+        item.scene.audio ? (
+          <Sequence key={i} from={item.from} durationInFrames={item.duration}>
+            <Audio src={item.scene.audio} />
           </Sequence>
-        );
-      })}
+        ) : null,
+      )}
+
+      <Sequence from={outroFrom} durationInFrames={outro}>
+        <Outro t={t} topic={topic || "maths"} />
+        {outroAudio ? <Audio src={outroAudio} /> : null}
+      </Sequence>
+
+      {inScenes && active ? (
+        <div style={{ position: "absolute", left: 0, right: 0, bottom: wide ? 44 : 160, display: "flex", justifyContent: "center" }}>
+          <Caption t={t} item={active} width={Math.min(width - 150, 920)} />
+        </div>
+      ) : null}
+
+      {frame < outroFrom ? (
+        <div style={{ position: "absolute", left: 0, right: 0, bottom: wide ? 0 : 58 }}>
+          <Footer t={t} />
+        </div>
+      ) : null}
+
+      <TopProgress t={t} total={total} />
     </AbsoluteFill>
   );
 };
@@ -74,15 +726,53 @@ export const MyComposition = () => (
   <Composition
     id="PromptVideo"
     component={PromptVideo}
-    durationInFrames={FPS * 10}
+    durationInFrames={FPS * 30}
     fps={FPS}
-    width={1920}
-    height={1080}
+    width={SIZES.reel.width}
+    height={SIZES.reel.height}
     defaultProps={{
-      title: "Solving Quadratic Equations",
+      title: "Find the derivative of 3x² + 5x − 2",
+      question: "Find the derivative of $f(x) = 3x^2 + 5x - 2$",
+      topic: "calculus",
+      theme: "dark",
+      format: "reel",
       scenes: [
-        { heading: "Step 1", text: "Write the equation in standard form", equation: "ax² + bx + c = 0" },
-        { heading: "Step 2", text: "Apply the quadratic formula", equation: "x = (−b ± √(b² − 4ac)) / 2a" },
+        {
+          kind: "given",
+          chapter: "The problem",
+          heading: "Differentiate *term by term*",
+          label: "Given",
+          text: "We need the derivative of $3x^2 + 5x - 2$.",
+          equation: "f(x) = 3x^2 + 5x - 2",
+          seconds: 4,
+        },
+        {
+          kind: "rule",
+          label: "Power rule",
+          text: "The *power rule* drops the exponent in front.",
+          equation: "\\frac{d}{dx} x^n = n\\,x^{n-1}",
+          seconds: 4,
+        },
+        {
+          kind: "step",
+          chapter: "Solve",
+          heading: "Apply it to *each term*",
+          label: "Step 1",
+          text: "So $3x^2$ becomes $6x$.",
+          equation: "\\frac{d}{dx}(3x^2) = 3 \\cdot 2x = 6x",
+          seconds: 4,
+        },
+        { kind: "step", label: "Step 2", text: "A plain $5x$ differentiates to *5*.", equation: "\\frac{d}{dx}(5x) = 5", seconds: 3.5 },
+        { kind: "step", label: "Step 3", text: "And a constant has *zero* slope.", equation: "\\frac{d}{dx}(-2) = 0", seconds: 3.5 },
+        {
+          kind: "answer",
+          chapter: "Answer",
+          heading: "The derivative is *6x + 5*",
+          label: "Answer",
+          text: "So the answer is $6x + 5$!",
+          equation: "f'(x) = 6x + 5",
+          seconds: 4,
+        },
       ],
     } satisfies PromptVideoProps}
     calculateMetadata={calculateMetadata}

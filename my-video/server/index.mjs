@@ -1,4 +1,8 @@
-// Minimal render server: POST /render {title, scenes[]} -> {jobId}; GET /jobs/:id; GET /jobs/:id/file
+// Minimal render server:
+//   POST /render {title, scenes[], theme?, narrate?} -> {jobId}
+//   GET  /jobs/:id        -> {status, stage, progress, error?}
+//   GET  /jobs/:id/file   -> the mp4 (supports Range)
+//   GET  /audio/:id/:n.wav -> narration clips (used by the renderer itself)
 import http from "node:http";
 import path from "node:path";
 import fs from "node:fs";
@@ -8,46 +12,143 @@ import { bundle } from "@remotion/bundler";
 import { renderMedia, selectComposition } from "@remotion/renderer";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+try {
+  process.loadEnvFile(path.join(root, ".env")); // OPENROUTER_API_KEY, NARRATION_* (optional)
+} catch {
+  // no .env: narration stays off unless the variables are set in the environment
+}
+const { narrationConfig, sceneScript, introScript, speak } = await import("./narration.mjs");
+
 const outDir = path.join(root, "out");
 fs.mkdirSync(outDir, { recursive: true });
 const PORT = Number(process.env.PORT || 3100);
 const API_KEY = process.env.RENDER_API_KEY || "";
 const MAX_SCENES = 12;
+const AUDIO_BASE = `http://127.0.0.1:${PORT}/audio`;
 
-const jobs = new Map(); // id -> {status, progress, error}
+const jobs = new Map(); // id -> {status, stage, progress, error}
 let queue = Promise.resolve();
 
 console.log("Bundling Remotion project...");
 const serveUrl = await bundle({ entryPoint: path.join(root, "src/index.ts") });
 console.log("Bundle ready.");
+console.log(narrationConfig().key ? `Narration on (${narrationConfig().model}, voice ${narrationConfig().voice}).` : "Narration off (no OPENROUTER_API_KEY).");
+
+const KINDS = new Set(["given", "rule", "step", "answer", "note", "plot"]);
+
+function sanitizePlot(p) {
+  if (!p || typeof p !== "object" || typeof p.fn !== "string") return undefined;
+  const pair = (v) => (Array.isArray(v) && v.length === 2 && v.every((n) => Number.isFinite(Number(n))) ? [Number(v[0]), Number(v[1])] : undefined);
+  const str = (v, n) => (typeof v === "string" ? v.slice(0, n) : undefined);
+  return {
+    fn: p.fn.slice(0, 120),
+    domain: pair(p.domain),
+    range: pair(p.range),
+    label: str(p.label, 40),
+    badge: str(p.badge, 60),
+    tangentAt: Number.isFinite(Number(p.tangentAt)) ? Number(p.tangentAt) : undefined,
+    secant: pair(p.secant),
+    points: (Array.isArray(p.points) ? p.points : [])
+      .slice(0, 4)
+      .filter((pt) => Number.isFinite(Number(pt?.x)))
+      .map((pt) => ({ x: Number(pt.x), label: str(pt.label, 24), accent: pt.accent === true })),
+    table: (Array.isArray(p.table) ? p.table : [])
+      .slice(0, 4)
+      .map((row) => (Array.isArray(row) ? row.slice(0, 8).map((c) => String(c).slice(0, 12)) : []))
+      .filter((row) => row.length),
+  };
+}
 
 function sanitize(body) {
   const str = (v, n) => (typeof v === "string" ? v.slice(0, n) : undefined);
   const title = str(body?.title, 120)?.trim();
   if (!title) return null;
   const scenes = (Array.isArray(body.scenes) ? body.scenes : []).slice(0, MAX_SCENES).map((s) => ({
-    heading: str(s?.heading, 100),
-    text: str(s?.text, 300),
-    equation: str(s?.equation, 120),
-    seconds: Math.min(Math.max(Number(s?.seconds) || 5, 2), 15),
+    kind: KINDS.has(s?.kind) ? s.kind : undefined,
+    chapter: str(s?.chapter, 40),
+    heading: str(s?.heading, 80),
+    label: str(s?.label, 24),
+    text: str(s?.text, 220),
+    equation: str(s?.equation, 160),
+    plot: sanitizePlot(s?.plot),
+    seconds: Math.min(Math.max(Number(s?.seconds) || 4, 2), 15),
   }));
-  return { title, scenes: scenes.length ? scenes : [{ text: title, seconds: 4 }] };
+  const theme = body?.theme === "light" ? "light" : "dark";
+  const format = body?.format === "wide" ? "wide" : "reel";
+  const narrate = body?.narrate !== false;
+  return {
+    title,
+    question: str(body?.question, 220) || title,
+    topic: str(body?.topic, 40) || "maths",
+    theme,
+    format,
+    narrate,
+    scenes: scenes.length ? scenes : [{ kind: "given", label: "Question", text: title, seconds: 4 }],
+  };
 }
 
-function startJob(inputProps) {
+/** Record the intro + one clip per scene, then stretch each part so the voice fits. */
+async function addNarration(id, props, job) {
+  const cfg = narrationConfig();
+  if (!props.narrate || !cfg.key) return props;
+  const dir = path.join(outDir, id);
+  fs.mkdirSync(dir, { recursive: true });
+  // One clip per beat: the opening line, then each scene's caption, which is also its subtitle.
+  const parts = [introScript(props), ...props.scenes.map(sceneScript)];
+  let done = 0;
+  // A few clips at a time keeps it quick without hammering the API.
+  const results = new Array(parts.length);
+  const worker = async (start) => {
+    for (let i = start; i < parts.length; i += 3) {
+      results[i] = parts[i] ? await speak(parts[i], path.join(dir, `${i}.wav`), cfg) : null;
+      job.progress = Math.round((++done / parts.length) * 20);
+    }
+  };
+  await Promise.all([0, 1, 2].map(worker));
+  // results[i] is the clip length in seconds, or null if that clip was dropped (left silent).
+  const url = (i) => (results[i] == null ? undefined : `${AUDIO_BASE}/${id}/${i}.wav`);
+  const missing = results.filter((r, i) => r == null && parts[i]).length;
+  if (missing) job.warning = `Narration was skipped for ${missing} part(s) of this video.`;
+  return {
+    ...props,
+    introAudio: url(0),
+    introSeconds: results[0] == null ? undefined : Math.max(2.8, results[0] + 1),
+    scenes: props.scenes.map((s, i) => ({
+      ...s,
+      audio: url(i + 1),
+      // Reel pacing: give the voice room, but never let one beat sit on screen for ages.
+      seconds: results[i + 1] == null ? s.seconds : Math.min(Math.max(s.seconds, results[i + 1] + 0.9), 12),
+    })),
+  };
+}
+
+function startJob(baseProps) {
   const id = crypto.randomUUID();
-  jobs.set(id, { status: "queued", progress: 0 });
+  jobs.set(id, { status: "queued", stage: "queued", progress: 0 });
   queue = queue.then(async () => {
     const job = jobs.get(id);
     job.status = "processing";
     try {
+      let inputProps = baseProps;
+      if (baseProps.narrate && narrationConfig().key) {
+        job.stage = "voice";
+        try {
+          inputProps = await addNarration(id, baseProps, job);
+        } catch (e) {
+          // A voice problem should not cost the student their video: render it silent instead.
+          console.error(`job ${id}: narration failed, rendering without sound:`, e.message);
+          job.warning = "Narration failed; the video has no sound.";
+        }
+      }
+      job.stage = "render";
+      const base = job.progress;
       const composition = await selectComposition({ serveUrl, id: "PromptVideo", inputProps });
       await renderMedia({
         composition, serveUrl, inputProps, codec: "h264",
         outputLocation: path.join(outDir, `${id}.mp4`),
-        onProgress: ({ progress }) => { job.progress = Math.round(progress * 100); },
+        onProgress: ({ progress }) => { job.progress = Math.round(base + progress * (100 - base)); },
       });
-      job.status = "complete"; job.progress = 100;
+      job.status = "complete"; job.stage = "done"; job.progress = 100;
     } catch (e) {
       console.error(e);
       job.status = "failed"; job.error = String(e.message || e);
@@ -58,9 +159,29 @@ function startJob(inputProps) {
 
 const send = (res, code, obj) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(obj)); };
 
+function sendFile(req, res, file, type) {
+  const size = fs.statSync(file).size; const range = req.headers.range?.match(/bytes=(\d*)-(\d*)/);
+  if (range) {
+    const start = range[1] ? Number(range[1]) : 0; const end = range[2] ? Math.min(Number(range[2]), size - 1) : size - 1;
+    res.writeHead(206, { "content-type": type, "accept-ranges": "bytes", "content-range": `bytes ${start}-${end}/${size}`, "content-length": end - start + 1 });
+    return fs.createReadStream(file, { start, end }).pipe(res);
+  }
+  res.writeHead(200, { "content-type": type, "accept-ranges": "bytes", "content-length": size });
+  return fs.createReadStream(file).pipe(res);
+}
+
 http.createServer(async (req, res) => {
-  if (API_KEY && req.headers["x-api-key"] !== API_KEY) return send(res, 401, { error: "unauthorized" });
   const url = new URL(req.url, "http://x");
+
+  // Narration clips are fetched by the headless renderer, which cannot send the API key.
+  // The job ids are random UUIDs and the server only listens on 127.0.0.1.
+  const a = url.pathname.match(/^\/audio\/([0-9a-f-]{36})\/(\d{1,2})\.wav$/);
+  if (req.method === "GET" && a) {
+    const file = path.join(outDir, a[1], `${a[2]}.wav`);
+    return fs.existsSync(file) ? sendFile(req, res, file, "audio/wav") : send(res, 404, { error: "not found" });
+  }
+
+  if (API_KEY && req.headers["x-api-key"] !== API_KEY) return send(res, 401, { error: "unauthorized" });
   const m = url.pathname.match(/^\/jobs\/([0-9a-f-]{36})(\/file)?$/);
 
   if (req.method === "POST" && url.pathname === "/render") {
@@ -75,14 +196,7 @@ http.createServer(async (req, res) => {
   if (req.method === "GET" && m && m[2]) {
     const j = jobs.get(m[1]); const file = path.join(outDir, `${m[1]}.mp4`);
     if (!j || j.status !== "complete" || !fs.existsSync(file)) return send(res, 404, { error: "not ready" });
-    const size = fs.statSync(file).size; const range = req.headers.range?.match(/bytes=(\d*)-(\d*)/);
-    if (range) {
-      const start = range[1] ? Number(range[1]) : 0; const end = range[2] ? Math.min(Number(range[2]), size - 1) : size - 1;
-      res.writeHead(206, { "content-type": "video/mp4", "accept-ranges": "bytes", "content-range": `bytes ${start}-${end}/${size}`, "content-length": end - start + 1 });
-      return fs.createReadStream(file, { start, end }).pipe(res);
-    }
-    res.writeHead(200, { "content-type": "video/mp4", "accept-ranges": "bytes", "content-length": size });
-    return fs.createReadStream(file).pipe(res);
+    return sendFile(req, res, file, "video/mp4");
   }
   send(res, 404, { error: "not found" });
 }).listen(PORT, "127.0.0.1", () => console.log(`Render server on http://127.0.0.1:${PORT}`));
