@@ -281,27 +281,24 @@ const QuestionCard: React.FC<{ t: Theme; question: string; width: number; startF
     <div
       style={{
         width,
-        background: t.card,
-        borderRadius: 28,
-        boxShadow: t.shadow,
+        // Same surface as the step-by-step board below it, so the two read as one set.
+        background: t.board,
+        border: `2px solid ${t.boardLine}`,
+        borderLeft: `6px solid ${t.brand}`,
+        borderRadius: 32,
+        boxShadow: t.boardShadow,
         overflow: "hidden",
         opacity,
         transform: `translateY(${lift}px)`,
       }}
     >
-      <div style={{ background: "#F3F4F7", borderBottom: `1px solid ${t.cardLine}`, padding: "14px 26px", display: "flex", alignItems: "center", gap: 10 }}>
-        {["#FF5F57", "#FEBC2E", "#28C840"].map((c) => (
-          <span key={c} style={{ width: 16, height: 16, borderRadius: 999, background: c }} />
-        ))}
-        <span style={{ marginLeft: 14, fontSize: 22, color: "#6B7280", fontWeight: 600 }}>mathemly.com/solve</span>
-      </div>
-      <div style={{ padding: "30px 38px 34px" }}>
-        <div style={{ fontSize: 21, fontWeight: 800, letterSpacing: "0.14em", color: t.brandDeep, textTransform: "uppercase" }}>Question</div>
+      <div style={{ padding: "30px 40px 34px" }}>
+        <div style={{ fontSize: 22, fontWeight: 800, letterSpacing: "0.14em", color: t.brandBright, textTransform: "uppercase" }}>Question</div>
         <RichText
           size={size}
           mathSize={size * 1.08}
-          highlight={t.brandDeep}
-          style={{ display: "block", marginTop: 14, fontWeight: 700, color: t.cardInk, lineHeight: 1.35 }}
+          highlight={t.brandBright}
+          style={{ display: "block", marginTop: 14, fontWeight: 700, color: t.boardHeader, lineHeight: 1.35 }}
         >
           {question}
         </RichText>
