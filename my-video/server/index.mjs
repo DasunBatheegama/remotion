@@ -40,18 +40,26 @@ function sanitizePlot(p) {
   if (!p || typeof p !== "object" || typeof p.fn !== "string") return undefined;
   const pair = (v) => (Array.isArray(v) && v.length === 2 && v.every((n) => Number.isFinite(Number(n))) ? [Number(v[0]), Number(v[1])] : undefined);
   const str = (v, n) => (typeof v === "string" ? v.slice(0, n) : undefined);
+  // Number(null) and Number("") are 0, which would draw a tangent at x = 0 nobody asked for.
+  const num = (v) => (typeof v === "number" || (typeof v === "string" && v.trim() !== "")) && Number.isFinite(Number(v)) ? Number(v) : undefined;
   return {
     fn: p.fn.slice(0, 120),
     domain: pair(p.domain),
     range: pair(p.range),
     label: str(p.label, 40),
     badge: str(p.badge, 60),
-    tangentAt: Number.isFinite(Number(p.tangentAt)) ? Number(p.tangentAt) : undefined,
+    tangentAt: num(p.tangentAt),
+    lineLabel: str(p.lineLabel, 40),
     secant: pair(p.secant),
+    secantTo: num(p.secantTo),
+    becomesTangent: p.becomesTangent === true,
+    riseRun: p.riseRun === true,
+    zoomTo: pair(p.zoomTo),
+    limitColumn: p.limitColumn === true,
     points: (Array.isArray(p.points) ? p.points : [])
       .slice(0, 4)
       .filter((pt) => Number.isFinite(Number(pt?.x)))
-      .map((pt) => ({ x: Number(pt.x), label: str(pt.label, 24), accent: pt.accent === true })),
+      .map((pt) => ({ x: Number(pt.x), toX: num(pt.toX), label: str(pt.label, 24), accent: pt.accent === true })),
     table: (Array.isArray(p.table) ? p.table : [])
       .slice(0, 4)
       .map((row) => (Array.isArray(row) ? row.slice(0, 8).map((c) => String(c).slice(0, 12)) : []))

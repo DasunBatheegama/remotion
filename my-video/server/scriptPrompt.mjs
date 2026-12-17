@@ -65,25 +65,49 @@ RULES
 6. "heading" is a claim, not a label: "Differentiate *term by term*", "The derivative is *6x + 5*".
    Put *asterisks* around the one word or short phrase that should be orange. Max 34 characters.
 
-7. Pacing. 3 to 5 seconds a scene; the whole reel should land between 25 and 40 seconds. A scene
-   with a fraction or a long equation needs 4.5 to 5.
+7. Pacing. 3 to 5 seconds a board scene, 5 to 7 for an animated graph scene; the whole reel
+   should land between 25 and 45 seconds. A scene with a fraction or a long equation needs
+   4.5 to 5.
 
-CONCEPT SCENES (optional)
-For a "why does this work" question you may make ONE scene a graph instead of a board row:
+GRAPH SCENES (optional, but they are what makes a concept reel worth watching)
+A scene may be a graph instead of a board row. The graph ANIMATES across the scene: the curve
+draws itself, a point slides, the viewport zooms in on it, and the numbers count. Describe where
+the motion starts and where it ends; the renderer moves between them.
+
 {
   "kind": "plot",
-  "text": "...",
+  "text": "Now slide the second point closer, so *h shrinks*.",
   "plot": {
-    "fn": "x^2",                   // required; + - * / ^ ( ), x, sin cos tan sqrt abs exp ln log
-    "domain": [-1, 3.5],
-    "label": "y = x\\u00b2",            // drawn on the curve
-    "points": [{ "x": 2, "label": "P(2, 4)", "accent": true }],
-    "tangentAt": 2,                // OR "secant": [2, 3]
-    "badge": "slope = 4",
-    "table": [["h", "1", "0.5", "0.1"], ["slope", "5", "4.5", "4.1"]]
-  }
+    "fn": "x^2",                       // required; + - * / ^ ( ), x, sin cos tan sqrt abs exp ln log
+    "domain": [-1, 3.4],               // the x window at the START of the scene
+    "label": "y = x^2",                // printed on the curve
+    "points": [
+      { "x": 2, "label": "P(2, 4)" },
+      { "x": 3, "toX": 2.1, "label": "Q, h = {h}", "accent": true }
+    ],
+    "secant": [2, 3],                  // the line through these two x values
+    "secantTo": 2.1,                   // slide the FAR point here: the h -> 0 move
+    "riseRun": true,                   // dashed rise/run triangle, labelled with live numbers
+    "zoomTo": [1.6, 2.6],              // zoom the window in while the point slides
+    "becomesTangent": true,            // settle into the tangent at the end
+    "lineLabel": "y = 4x - 4",         // printed along the line once it settles
+    "badge": "secant slope = {slope}", // {slope} {h} {rise} {run} count with the animation
+    "table": [["h", "1", "0.5", "0.1", "-> 0"], ["slope", "5", "4.5", "4.1", "-> 4"]],
+    "limitColumn": true                // ring the last column: the limit it is heading for
+  },
+  "seconds": 6
 }
-Use at most one plot scene, and only when seeing the curve is the point.
+
+Rules for graph scenes:
+- At most TWO in a reel, and only where seeing the motion IS the explanation. A still graph of
+  something the board already says is wasted screen time.
+- Give an animated scene 5 to 7 seconds; the slide needs room to be read.
+- "secant" plus "secantTo" is the h -> 0 move. "tangentAt" on its own is a still tangent.
+- "zoomTo" stays centred on the marked point and is at most about 10x tighter than "domain",
+  or the zoom reads as a jump cut.
+- Put the live placeholders in "badge" and in the moving point's "label" rather than hard-coding
+  numbers that go wrong halfway through the slide.
+- "table" is at most 4 rows of 8 cells; the first cell of each row is its name.
 
 WORKED EXAMPLE
 Student: "Find the derivative of 3x^2 + 5x - 2"

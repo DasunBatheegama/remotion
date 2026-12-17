@@ -626,13 +626,16 @@ const Stage: React.FC<{
         plot={plotScene.plot!}
         width={colWidth}
         height={Math.min(Math.round(colWidth * 0.86), wide ? 560 : 760)}
-        reveal={interpolate(frame - active.from, [0, active.duration * 0.8], [0, 1], { extrapolateLeft: "clamp", extrapolateRight: "clamp" })}
+        progress={interpolate(frame - active.from, [0, active.duration], [0, 1], { extrapolateLeft: "clamp", extrapolateRight: "clamp" })}
       />
       {plotScene.plot!.table ? (
         <PlotTable
           t={t}
           rows={plotScene.plot!.table!}
-          reveal={interpolate(frame - active.from, [active.duration * 0.2, active.duration * 0.9], [0, 1], {
+          limitColumn={plotScene.plot!.limitColumn}
+          // The columns fill in as the point slides, so the table and the graph tell the same
+          // story at the same moment.
+          reveal={interpolate(frame - active.from, [active.duration * 0.28, active.duration * 0.96], [0, 1], {
             extrapolateLeft: "clamp",
             extrapolateRight: "clamp",
           })}

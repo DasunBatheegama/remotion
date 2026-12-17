@@ -8,7 +8,13 @@
 import React from "react";
 import { Theme, FONT_FAMILY, MATH_FONT } from "./theme";
 
-export type PlotPoint = { x: number; label?: string; accent?: boolean };
+export type PlotPoint = {
+  x: number;
+  label?: string;
+  accent?: boolean;
+  /** Slide the point from `x` to here across the scene - the moving Q of the reference reel. */
+  toX?: number;
+};
 
 export type Plot = {
   /** The curve, e.g. "x^2" or "sin(x)". */
@@ -20,12 +26,24 @@ export type Plot = {
   points?: PlotPoint[];
   /** Draw the tangent at this x. */
   tangentAt?: number;
+  /** Printed along the straight line once it has settled, e.g. "y = 4x - 4". */
+  lineLabel?: string;
   /** Draw the secant through these two x values. */
   secant?: [number, number];
-  /** Corner chip, e.g. "secant slope = 4.16". */
+  /** Slide the secant's far point to here across the scene: the h -> 0 move. */
+  secantTo?: number;
+  /** Once the far point has arrived, settle the secant into the tangent at `secant[0]`. */
+  becomesTangent?: boolean;
+  /** Dashed rise/run triangle on the secant, labelled with the live numbers. */
+  riseRun?: boolean;
+  /** Zoom the viewport to this x window while the point slides. */
+  zoomTo?: [number, number];
+  /** Corner chip. `{slope}`, `{h}`, `{rise}` and `{run}` are replaced with the live values. */
   badge?: string;
   /** Rows under the chart, e.g. [["h", "1", "0.5"], ["slope", "5", "4.5"]]. */
   table?: string[][];
+  /** Draw the table's last column as the limit it is heading for, ringed in orange. */
+  limitColumn?: boolean;
 };
 
 const FUNCS: Record<string, (v: number) => number> = {
@@ -140,46 +158,139 @@ function tickStep(span: number, target = 6) {
   const raw = span / target;
   const mag = Math.pow(10, Math.floor(Math.log10(raw)));
   const n = raw / mag;
-  return (n >= 5 ? 5 : n >= 2 ? 2 : 1) * mag;
+  let step = (n >= 5 ? 5 : n >= 2 ? 2 : 1) * mag;
+  // A zoomed-in window can still land on eleven gridlines; thin them rather than crowd the axis.
+  while (span / step > 9) step *= 2;
+  return step;
 }
+
+const SUPER = "⁰¹²³⁴⁵⁶⁷⁸⁹";
+
+/**
+ * "x^2" -> "x²", "x^{10}" -> "x¹⁰". Labels inside the chart are plain SVG text rather than
+ * typeset maths, so a caret would otherwise be drawn as a caret.
+ */
+const sup = (label: string) =>
+  label.replace(/\^\{?(-?[0-9]+)\}?/g, (_m, d: string) =>
+    d.replace(/-/g, "⁻").replace(/[0-9]/g, (c) => SUPER[Number(c)]),
+  );
 
 const fmt = (v: number) => {
   const r = Math.round(v * 100) / 100;
   return Object.is(r, -0) ? "0" : String(r);
 };
 
+/* --------------------------------------------------------------- animation */
+
+const clamp01 = (v: number) => (v < 0 ? 0 : v > 1 ? 1 : v);
+/** Smooth both ends: the slide should start and stop gently, as it does in the reference reel. */
+const ease = (v: number) => {
+  const p = clamp01(v);
+  return p * p * (3 - 2 * p);
+};
+const mix = (a: number, b: number, p: number) => a + (b - a) * p;
+
+/** The beats of a plot scene, as fractions of its running time. */
+const DRAW_TO = 0.3; // the curve draws in
+const MOVE_FROM = 0.3; // the point starts sliding and the viewport starts zooming
+const MOVE_TO = 0.85; // it arrives
+/** After MOVE_TO the secant settles into the tangent and the line label appears. */
+
 /**
- * `reveal` (0..1) draws the curve and the lines in, so the card animates rather than
- * appearing all at once.
+ * 2 dp, but a trailing zero only where it carries meaning: 5 stays "5", 4.5 reads "4.50" and
+ * 0.01 reads "0.01" - the same convention as the badge in the reference reel.
  */
-export const PlotCard: React.FC<{ t: Theme; plot: Plot; width: number; height: number; reveal: number }> = ({
-  t,
-  plot,
-  width,
-  height,
-  reveal,
-}) => {
+const num = (v: number, dp = 2) => (Number.isFinite(v) ? v.toFixed(dp).replace(/\.0+$/, "") : "—");
+
+/** Fill `{slope}`, `{h}`, `{rise}`, `{run}` in a badge or a point label with the live values. */
+const fill = (tpl: string, vals: Record<string, number>) =>
+  tpl.replace(/\{(slope|h|rise|run|x|y)\}/g, (_m, k: string) => num(vals[k]));
+
+/**
+ * The graph card.
+ *
+ * `progress` is 0..1 across the scene, and everything on the card is a function of it: the curve
+ * draws itself, the secant's far point slides toward the near one, the viewport zooms in on the
+ * point as it does, the badge counts down with the real numbers, and the secant settles into the
+ * tangent at the end. That motion IS the explanation - a still graph of the same thing says much
+ * less.
+ */
+export const PlotCard: React.FC<{
+  t: Theme;
+  plot: Plot;
+  width: number;
+  height: number;
+  /** 0..1 across the scene. */
+  progress: number;
+}> = ({ t, plot, width, height, progress }) => {
   const f = React.useMemo(() => compile(plot.fn), [plot.fn]);
-  const [x0, x1] = plot.domain ?? [-1, 3.4];
+  const p = clamp01(progress);
+  const reveal = clamp01(p / DRAW_TO);
+  const move = ease((p - MOVE_FROM) / (MOVE_TO - MOVE_FROM));
+  const settle = clamp01((p - MOVE_TO) / (1 - MOVE_TO));
 
-  const samples = React.useMemo(() => {
-    const pts: { x: number; y: number }[] = [];
-    for (let k = 0; k <= 400; k++) {
-      const x = x0 + ((x1 - x0) * k) / 400;
-      pts.push({ x, y: f(x) });
-    }
-    return pts;
-  }, [f, x0, x1]);
+  /* ---- the straight line, and the numbers that follow it ---- */
 
-  const [y0, y1] = React.useMemo((): [number, number] => {
+  const anchor = plot.secant ? plot.secant[0] : plot.tangentAt;
+  const farStart = plot.secant?.[1];
+  const far = farStart === undefined ? undefined : plot.secantTo === undefined ? farStart : mix(farStart, plot.secantTo, move);
+  const deriv = (a: number) => (f(a + 1e-5) - f(a - 1e-5)) / 2e-5;
+  const h = anchor !== undefined && far !== undefined ? far - anchor : NaN;
+  // Below this gap the secant IS the tangent to the pixel; take the derivative before the
+  // difference quotient divides by something near zero.
+  const collapsed = !(Math.abs(h) > 1e-3);
+  const slope =
+    anchor === undefined
+      ? NaN
+      : far === undefined || collapsed
+        ? deriv(anchor)
+        : (f(far) - f(anchor)) / (far - anchor);
+  const rise = anchor !== undefined && far !== undefined ? f(far) - f(anchor) : NaN;
+  const vals: Record<string, number> = {
+    slope,
+    h,
+    run: h,
+    rise,
+    x: anchor ?? NaN,
+    y: anchor === undefined ? NaN : f(anchor),
+  };
+
+  /* ---- the viewport, which zooms while the point slides ---- */
+
+  const base = plot.domain ?? [-1, 3.4];
+  const x0 = plot.zoomTo ? mix(base[0], plot.zoomTo[0], move) : base[0];
+  const x1 = plot.zoomTo ? mix(base[1], plot.zoomTo[1], move) : base[1];
+
+  const samples: { x: number; y: number }[] = [];
+  for (let k = 0; k <= 360; k++) {
+    const x = x0 + ((x1 - x0) * k) / 360;
+    samples.push({ x, y: f(x) });
+  }
+
+  const [y0, y1] = ((): [number, number] => {
     if (plot.range) return plot.range;
-    const ys = samples.map((p) => p.y).filter(Number.isFinite);
+    const ys = samples.map((s) => s.y).filter(Number.isFinite);
     if (!ys.length) return [-1, 1];
-    const lo = Math.min(...ys, 0);
-    const hi = Math.max(...ys, 0);
-    const pad = (hi - lo || 1) * 0.12;
+    let lo = Math.min(...ys);
+    let hi = Math.max(...ys);
+    // While the whole curve is in view, keep the x axis in frame. Once we have zoomed in on a
+    // point the axis is far away, and framing the point instead is what makes the zoom read.
+    if (x0 <= 0 && x1 >= 0) {
+      lo = Math.min(lo, 0);
+      hi = Math.max(hi, 0);
+    }
+    // A marked point must not slide out of frame.
+    for (const pt of plot.points ?? []) {
+      const px = pt.toX === undefined ? pt.x : mix(pt.x, pt.toX, move);
+      if (px < x0 || px > x1) continue;
+      const py = f(px);
+      if (!Number.isFinite(py)) continue;
+      lo = Math.min(lo, py);
+      hi = Math.max(hi, py);
+    }
+    const pad = (hi - lo || 1) * 0.14;
     return [lo - pad, hi + pad];
-  }, [plot.range, samples]);
+  })();
 
   // Leave room at the top for the badge, which sits over the card like in the reference reel.
   const pad = { l: 64, r: 34, t: plot.badge ? 86 : 34, b: 48 };
@@ -188,23 +299,18 @@ export const PlotCard: React.FC<{ t: Theme; plot: Plot; width: number; height: n
   const sx = (x: number) => pad.l + ((x - x0) / (x1 - x0)) * iw;
   const sy = (y: number) => pad.t + ih - ((y - y0) / (y1 - y0)) * ih;
 
-  const curve = React.useMemo(() => {
-    const cut = Math.max(2, Math.round(samples.length * reveal));
-    let d = "";
-    let pen = false;
-    for (let k = 0; k < cut; k++) {
-      const p = samples[k];
-      if (!Number.isFinite(p.y) || p.y < y0 - (y1 - y0) || p.y > y1 + (y1 - y0)) {
-        pen = false;
-        continue;
-      }
-      d += `${pen ? "L" : "M"}${sx(p.x).toFixed(1)},${sy(p.y).toFixed(1)}`;
-      pen = true;
+  const cut = Math.max(2, Math.round(samples.length * reveal));
+  let curve = "";
+  let pen = false;
+  for (let k = 0; k < cut; k++) {
+    const s = samples[k];
+    if (!Number.isFinite(s.y) || s.y < y0 - (y1 - y0) || s.y > y1 + (y1 - y0)) {
+      pen = false;
+      continue;
     }
-    return d;
-  // sx/sy are pure functions of the values already listed here.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [samples, reveal, y0, y1, x0, x1, width, height]);
+    curve += `${pen ? "L" : "M"}${sx(s.x).toFixed(1)},${sy(s.y).toFixed(1)}`;
+    pen = true;
+  }
 
   const stepX = tickStep(x1 - x0);
   const stepY = tickStep(y1 - y0);
@@ -213,30 +319,65 @@ export const PlotCard: React.FC<{ t: Theme; plot: Plot; width: number; height: n
   const yTicks: number[] = [];
   for (let v = Math.ceil(y0 / stepY) * stepY; v <= y1 + 1e-9; v += stepY) yTicks.push(v);
 
-  /** A straight line through (a, f(a)) with the given slope, clipped to the card. */
-  const line = (a: number, slope: number) => {
-    const ya = f(a);
-    if (!Number.isFinite(ya) || !Number.isFinite(slope)) return null;
-    const at = (x: number) => ya + slope * (x - a);
+  /** The secant or tangent, clipped to the viewport. */
+  const straight = (() => {
+    if (anchor === undefined || !Number.isFinite(slope)) return null;
+    const ya = f(anchor);
+    if (!Number.isFinite(ya)) return null;
+    const at = (x: number) => ya + slope * (x - anchor);
     return { x1: sx(x0), y1: sy(at(x0)), x2: sx(x1), y2: sy(at(x1)) };
-  };
-
-  const tangent =
-    plot.tangentAt === undefined
-      ? null
-      : line(plot.tangentAt, (f(plot.tangentAt + 1e-4) - f(plot.tangentAt - 1e-4)) / 2e-4);
-  const secant =
-    plot.secant === undefined
-      ? null
-      : line(plot.secant[0], (f(plot.secant[1]) - f(plot.secant[0])) / (plot.secant[1] - plot.secant[0]));
-
-  const lineReveal = Math.max(0, Math.min(1, (reveal - 0.45) / 0.45));
+  })();
+  const lineReveal = clamp01((p - 0.16) / 0.22);
+  // The triangle has nothing left to show once the two points have all but met.
+  // How far apart the two points are ON SCREEN. Once they are all but touching there is no room
+  // for a triangle or for two labels, and the numbers they carry are already in the table.
+  const gapPx = anchor !== undefined && far !== undefined ? Math.abs(sx(far) - sx(anchor)) : Infinity;
+  const closeFade = clamp01((gapPx - 30) / 70);
+  const triangle = plot.riseRun && anchor !== undefined && far !== undefined && closeFade > 0;
   const axisY = y0 <= 0 && y1 >= 0 ? sy(0) : null;
   const axisX = x0 <= 0 && x1 >= 0 ? sx(0) : null;
+  const tangentNow = plot.becomesTangent ? settle : 0;
+  // Once the view zooms in, the point labels, the triangle labels and the curve all end up in
+  // the same square inch. A stroke in the card colour behind the glyphs keeps each readable
+  // whatever it lands on.
+  const halo = {
+    fill: t.inkSoft,
+    fontSize: 24,
+    fontWeight: 700,
+    fontFamily: FONT_FAMILY,
+    stroke: t.board,
+    strokeWidth: 7,
+    paintOrder: "stroke" as const,
+    strokeLinejoin: "round" as const,
+  };
+
+  /**
+   * Park a label on the side asked for, unless it would run off the card - then put it on the
+   * other side. Inter at weight 700 averages about 0.56em a glyph, which is close enough to
+   * decide a side without measuring text in the DOM.
+   */
+  const side = (xpx: number, text: string, size: number, prefer: "start" | "end", gap = 18) => {
+    const w = text.length * size * 0.56;
+    const fitsStart = xpx + gap + w <= pad.l + iw - 6;
+    const fitsEnd = xpx - gap - w >= pad.l + 6;
+    const start = prefer === "start" ? fitsStart || !fitsEnd : !fitsEnd && fitsStart;
+    const textAnchor: "start" | "end" = start ? "start" : "end";
+    return { x: start ? xpx + gap : xpx - gap, textAnchor };
+  };
 
   return (
     <div style={{ position: "relative", width, height }}>
-      <svg width={width} height={height} style={{ display: "block", borderRadius: 28, background: t.board, border: `2px solid ${t.boardLine}`, boxShadow: t.boardShadow }}>
+      <svg
+        width={width}
+        height={height}
+        style={{ display: "block", borderRadius: 28, background: t.board, border: `2px solid ${t.boardLine}`, boxShadow: t.boardShadow }}
+      >
+        <defs>
+          <clipPath id="plot-frame">
+            <rect x={pad.l} y={pad.t} width={iw} height={ih} />
+          </clipPath>
+        </defs>
+
         {xTicks.map((v) => (
           <line key={`gx${v}`} x1={sx(v)} y1={pad.t} x2={sx(v)} y2={pad.t + ih} stroke={t.boardLine} strokeWidth={1} />
         ))}
@@ -257,44 +398,104 @@ export const PlotCard: React.FC<{ t: Theme; plot: Plot; width: number; height: n
           </text>
         ))}
 
-        {secant && lineReveal > 0 && (
-          <line
-            x1={secant.x1} y1={secant.y1}
-            x2={secant.x1 + (secant.x2 - secant.x1) * lineReveal}
-            y2={secant.y1 + (secant.y2 - secant.y1) * lineReveal}
-            stroke={t.brand} strokeWidth={7} strokeLinecap="round" opacity={0.95}
-          />
-        )}
-        {tangent && lineReveal > 0 && (
-          <line
-            x1={tangent.x1} y1={tangent.y1}
-            x2={tangent.x1 + (tangent.x2 - tangent.x1) * lineReveal}
-            y2={tangent.y1 + (tangent.y2 - tangent.y1) * lineReveal}
-            stroke={t.brand} strokeWidth={7} strokeLinecap="round" opacity={0.95}
-          />
-        )}
+        <g clipPath="url(#plot-frame)">
+          {straight && lineReveal > 0 && (
+            <line
+              x1={straight.x1}
+              y1={straight.y1}
+              x2={straight.x1 + (straight.x2 - straight.x1) * lineReveal}
+              y2={straight.y1 + (straight.y2 - straight.y1) * lineReveal}
+              stroke={t.brand}
+              strokeWidth={7}
+              strokeLinecap="round"
+              opacity={0.95}
+            />
+          )}
 
-        <path d={curve} fill="none" stroke={t.ink} strokeWidth={6} strokeLinecap="round" strokeLinejoin="round" />
-
-        {(plot.points ?? []).map((p, i) => {
-          const y = f(p.x);
-          if (!Number.isFinite(y) || reveal < 0.5) return null;
-          return (
-            <g key={i} opacity={Math.min(1, (reveal - 0.5) / 0.2)}>
-              <circle cx={sx(p.x)} cy={sy(y)} r={11} fill={p.accent ? t.brand : t.ink} stroke={t.board} strokeWidth={4} />
-              {p.label && (
-                <text x={sx(p.x) + 20} y={sy(y) + 32} fill={p.accent ? t.brandBright : t.ink} fontSize={26} fontWeight={700} fontFamily={FONT_FAMILY}>
-                  {p.label}
-                </text>
-              )}
+          {triangle && lineReveal > 0.6 && anchor !== undefined && far !== undefined && (
+            <g opacity={clamp01((lineReveal - 0.6) / 0.4) * closeFade}>
+              <path
+                d={`M${sx(anchor)},${sy(f(anchor))} L${sx(far)},${sy(f(anchor))} L${sx(far)},${sy(f(far))}`}
+                fill="none"
+                stroke={t.inkSoft}
+                strokeWidth={3}
+                strokeDasharray="10 9"
+              />
+              <text
+                x={(sx(anchor) + sx(far)) / 2}
+                y={sy(f(anchor)) + 34}
+                textAnchor="middle"
+                {...halo}
+              >
+                run = {num(h)}
+              </text>
+              <text
+                {...halo}
+                {...side(sx(far), `rise = ${num(rise)}`, 24, "start", 16)}
+                y={(sy(f(anchor)) + sy(f(far))) / 2 + 8}
+              >
+                rise = {num(rise)}
+              </text>
             </g>
-          );
-        })}
+          )}
+
+          <path d={curve} fill="none" stroke={t.ink} strokeWidth={6} strokeLinecap="round" strokeLinejoin="round" />
+
+          {(plot.points ?? []).map((pt, i) => {
+            const moving = pt.toX !== undefined;
+            const px = moving ? mix(pt.x, pt.toX!, move) : pt.x;
+            const py = f(px);
+            if (!Number.isFinite(py) || reveal < 0.5) return null;
+            // The rise/run triangle grows to the RIGHT of the fixed point and below the moving
+            // one, so each label is parked on the side the triangle will not reach.
+            const text = pt.label ? fill(sup(pt.label), vals) : "";
+            return (
+              <g key={i} opacity={Math.min(1, (reveal - 0.5) / 0.2)}>
+                <circle cx={sx(px)} cy={sy(py)} r={11} fill={pt.accent ? t.brand : t.ink} stroke={t.board} strokeWidth={4} />
+                {pt.label && (
+                  <text
+                    {...halo}
+                    {...side(sx(px), text, 26, moving ? "start" : "end")}
+                    y={sy(py) + (moving ? -18 : 10)}
+                    fill={pt.accent ? t.brandBright : t.ink}
+                    fontSize={26}
+                    opacity={moving ? closeFade : 1}
+                  >
+                    {text}
+                  </text>
+                )}
+              </g>
+            );
+          })}
+
+          {plot.lineLabel && straight && tangentNow > 0 && (
+            <text
+              x={pad.l + iw - 18}
+              y={Math.max(pad.t + 36, Math.min(pad.t + ih - 18, straight.y2 + 44))}
+              {...halo}
+              fill={t.brandBright}
+              fontSize={30}
+              textAnchor="end"
+              opacity={tangentNow}
+            >
+              {fill(sup(plot.lineLabel), vals)}
+            </text>
+          )}
+        </g>
 
         {plot.label && (
-          // Sits in the upper-right dead space rather than on top of the y axis.
-          <text x={pad.l + iw * 0.62} y={pad.t + ih * 0.2} fill={t.ink} fontSize={34} fontWeight={700} fontFamily={MATH_FONT} fontStyle="italic">
-            {plot.label}
+          // Sits in the upper-left dead space rather than on top of the curve or the y axis.
+          <text
+            x={pad.l + iw * 0.14}
+            y={pad.t + ih * 0.22}
+            {...halo}
+            fill={t.ink}
+            fontSize={34}
+            fontFamily={MATH_FONT}
+            fontStyle="italic"
+            opacity={clamp01(reveal * 2) * (1 - 0.75 * move * (plot.zoomTo ? 1 : 0))}
+          >
+            {sup(plot.label)}
           </text>
         )}
       </svg>
@@ -302,27 +503,55 @@ export const PlotCard: React.FC<{ t: Theme; plot: Plot; width: number; height: n
       {plot.badge && (
         <div
           style={{
-            position: "absolute", top: 22, left: 26,
-            background: t.brandSoft, border: `2px solid ${t.brandBorder}`, color: t.brandBright,
-            borderRadius: 999, padding: "8px 22px", fontSize: 26, fontWeight: 700,
-            fontFamily: FONT_FAMILY, opacity: Math.min(1, reveal * 2),
+            position: "absolute",
+            top: 22,
+            left: 26,
+            background: t.brandSoft,
+            border: `2px solid ${t.brandBorder}`,
+            color: t.brandBright,
+            borderRadius: 999,
+            padding: "8px 22px",
+            fontSize: 26,
+            fontWeight: 700,
+            fontFamily: FONT_FAMILY,
+            opacity: Math.min(1, reveal * 2),
+            // The chip swells a little as the number lands, so the eye goes back to it.
+            transform: `scale(${1 + 0.06 * Math.sin(Math.PI * settle)})`,
+            boxShadow: settle > 0 ? `0 0 ${26 * settle}px rgba(255,132,0,${0.35 * settle})` : "none",
           }}
         >
-          {plot.badge}
+          {fill(plot.badge, vals)}
         </div>
       )}
     </div>
   );
 };
 
-/** The running table under the chart in the reference reel ("h / slope"). */
-export const PlotTable: React.FC<{ t: Theme; rows: string[][]; reveal: number }> = ({ t, rows, reveal }) => {
+/* ------------------------------------------------------------------ table */
+
+const T_LABEL_W = 132;
+const T_CELL_W = 104;
+const T_GAP = 12;
+
+/**
+ * The running table under the chart ("h / slope"). Columns arrive one at a time as the point
+ * slides, and the last one - the limit the numbers are heading for - is ringed in orange.
+ */
+export const PlotTable: React.FC<{ t: Theme; rows: string[][]; reveal: number; limitColumn?: boolean }> = ({
+  t,
+  rows,
+  reveal,
+  limitColumn,
+}) => {
   const cols = Math.max(...rows.map((r) => r.length));
   // Never show the bare label column on its own - an empty box reads as a bug, not as suspense.
-  const shown = Math.min(cols, Math.max(2, Math.round(cols * reveal)));
+  const shown = Math.min(cols, Math.max(2, Math.ceil(cols * clamp01(reveal))));
+  const ringed = limitColumn === true && shown === cols && cols > 2;
+  const ringIn = ringed ? clamp01((reveal - (cols - 1) / cols) * cols) : 0;
   return (
     <div
       style={{
+        position: "relative",
         background: t.board,
         border: `2px solid ${t.boardLine}`,
         borderRadius: 24,
@@ -332,24 +561,45 @@ export const PlotTable: React.FC<{ t: Theme; rows: string[][]; reveal: number }>
       }}
     >
       {rows.map((row, r) => (
-        <div key={r} style={{ display: "flex", alignItems: "center", gap: 10, padding: "8px 0" }}>
-          {row.slice(0, shown).map((cell, c) => (
-            <div
-              key={c}
-              style={{
-                minWidth: c === 0 ? 120 : 96,
-                fontSize: c === 0 ? 30 : 34,
-                fontWeight: c === 0 ? 600 : 700,
-                color: c === 0 ? t.inkSoft : r === rows.length - 1 ? t.brandBright : t.ink,
-                fontFamily: c === 0 ? FONT_FAMILY : MATH_FONT,
-                textAlign: c === 0 ? "left" : "center",
-              }}
-            >
-              {cell}
-            </div>
-          ))}
+        <div key={r} style={{ display: "flex", alignItems: "center", gap: T_GAP, padding: "8px 0" }}>
+          {row.slice(0, shown).map((cell, c) => {
+            const last = limitColumn === true && c === cols - 1;
+            return (
+              <div
+                key={c}
+                style={{
+                  width: c === 0 ? T_LABEL_W : T_CELL_W,
+                  flexShrink: 0,
+                  fontSize: c === 0 ? 30 : 34,
+                  fontWeight: c === 0 ? 600 : 700,
+                  color: c === 0 ? t.inkSoft : last || r === rows.length - 1 ? t.brandBright : t.ink,
+                  fontFamily: c === 0 ? FONT_FAMILY : MATH_FONT,
+                  textAlign: c === 0 ? "left" : "center",
+                  opacity: c < shown ? 1 : 0,
+                }}
+              >
+                {cell}
+              </div>
+            );
+          })}
         </div>
       ))}
+      {ringIn > 0 && (
+        <div
+          style={{
+            position: "absolute",
+            left: 28 + T_LABEL_W + T_GAP + (cols - 2) * (T_CELL_W + T_GAP) - 12,
+            top: 12,
+            width: T_CELL_W + 24,
+            bottom: 12,
+            border: `3px solid ${t.brandBorder}`,
+            borderRadius: 999,
+            opacity: ringIn,
+            transform: `scale(${0.86 + 0.14 * ringIn})`,
+            boxShadow: `0 0 ${30 * ringIn}px rgba(255,132,0,0.3)`,
+          }}
+        />
+      )}
     </div>
   );
 };

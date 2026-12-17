@@ -40,7 +40,7 @@ type Scene = {
   label?: string;     // the board's left gutter: "Given", "Power rule", "Step 2"
   text?: string;      // the spoken line AND the subtitle; $...$ for maths, *stars* for orange
   equation?: string;  // raw LaTeX for this row of the board
-  plot?: Plot;        // a graph instead of a board row
+  plot?: Plot;        // an animated graph instead of a board row - see below
   seconds?: number;   // 3-5; the server grows this to fit the narration
 };
 ```
@@ -61,10 +61,40 @@ fractions, it fits the space it has.
 | --- | --- |
 | `src/Composition.tsx` | the reel: backdrop, chapter chrome, question card, board, subtitles, intro and outro |
 | `src/math.tsx` | a dependency-free LaTeX typesetter — fractions, scripts, radicals, `\lim`, stretched fences, ~120 macros. `<Tex>` for equations, `<RichText>` for prose with `$...$` and `*stars*` |
-| `src/plot.tsx` | the graph card; expressions are parsed by a shunting-yard parser, never `eval` |
+| `src/plot.tsx` | the animated graph card; expressions are parsed by a shunting-yard parser, never `eval` |
 | `src/theme.ts` | every colour in the reel, light and dark |
 | `server/scriptPrompt.mjs` | the prompt that writes the scenes |
 | `server/narration.mjs` | LaTeX → speech, and one clip per subtitle |
+
+### The graph moves
+
+A `plot` scene is not a picture, it is a move. Everything on the card is a function of how far
+through the scene we are, so one scene can carry the whole `h → 0` argument:
+
+```ts
+type Plot = {
+  fn: string;                  // "x^2"; + - * / ^ ( ), x, sin cos tan sqrt abs exp ln log
+  domain?: [number, number];   // the x window at the START
+  zoomTo?: [number, number];   // ...and at the end: the view zooms as the point slides
+  range?: [number, number];    // fixed y window; by default it follows the visible curve
+  label?: string;              // printed on the curve; "x^2" is drawn as x²
+  points?: { x: number; toX?: number; label?: string; accent?: boolean }[];
+  secant?: [number, number];   // the line through these two x values
+  secantTo?: number;           // slide the far point here: the h → 0 move
+  becomesTangent?: boolean;    // settle into the tangent at secant[0]
+  tangentAt?: number;          // ...or just draw a still tangent
+  riseRun?: boolean;           // dashed rise/run triangle, labelled with the live numbers
+  lineLabel?: string;          // "y = 4x - 4", printed once the line settles
+  badge?: string;              // "secant slope = {slope}"
+  table?: string[][];          // columns arrive as the point slides
+  limitColumn?: boolean;       // ring the last column: the limit the numbers head for
+};
+```
+
+`{slope}`, `{h}`, `{rise}` and `{run}` in `badge` and in a point's `label` are replaced every
+frame with the real numbers, so the chip counts `5 → 4.50 → 4.01` as the secant rotates. Give an
+animated scene 5-7 seconds; the labels and the triangle fade out by themselves once the two
+points are too close together to tell apart.
 
 ## Writing a good reel
 
